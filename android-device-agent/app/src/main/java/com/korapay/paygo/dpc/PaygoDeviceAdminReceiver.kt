@@ -20,20 +20,13 @@ class PaygoDeviceAdminReceiver : DeviceAdminReceiver() {
         val extras = intent.getParcelableExtra<PersistableBundle>(
             DevicePolicyManager.EXTRA_PROVISIONING_ADMIN_EXTRAS_BUNDLE
         )
-        val leaseStore = EncryptedLeaseStore(context)
         extras?.let {
             val deviceId = it.getString("deviceId", "")
-            val imei = it.getString("imei", "")
-            val provisioningKeyHex = it.getString("provisioningKeyHex", "")
-            val initialPaidUntilMs = it.getLong("paidUntilMs", System.currentTimeMillis() + 7L * 86_400_000L)
-            val graceHours = it.getInt("graceHours", 72)
-            leaseStore.saveInitialProvisioning(
-                deviceId = deviceId,
-                imei = imei,
-                provisioningKeyHex = provisioningKeyHex,
-                paidUntilMs = initialPaidUntilMs,
-                graceHours = graceHours
-            )
+            val apiBaseUrl = it.getString("apiBaseUrl", "")
+            val enrollmentToken = it.getString("enrollmentToken", "")
+            if (deviceId.isNotBlank() && apiBaseUrl.startsWith("https://") && enrollmentToken.isNotBlank()) {
+                DeviceCredentialStore(context).saveBootstrap(apiBaseUrl, deviceId, enrollmentToken)
+            }
         }
 
         applyHardeningPolicies(context)

@@ -1,8 +1,12 @@
 package com.korapay.paygo.dpc
 
 import android.app.Activity
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
 import android.widget.Button
@@ -18,6 +22,15 @@ import android.widget.Toast
 class LockScreenActivity : Activity() {
 
     private lateinit var leaseStore: EncryptedLeaseStore
+    private val remoteUnlockReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            try {
+                stopLockTask()
+            } catch (_: Exception) {
+            }
+            finish()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -131,5 +144,24 @@ class LockScreenActivity : Activity() {
 
     override fun onBackPressed() {
         // Prevent exiting lock screen via Back button
+    }
+
+    override fun onStart() {
+        super.onStart()
+        val filter = IntentFilter(OfflineLeaseWatchdogService.ACTION_REMOTE_UNLOCKED)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(remoteUnlockReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("DEPRECATION")
+            registerReceiver(remoteUnlockReceiver, filter)
+        }
+    }
+
+    override fun onStop() {
+        try {
+            unregisterReceiver(remoteUnlockReceiver)
+        } catch (_: IllegalArgumentException) {
+        }
+        super.onStop()
     }
 }

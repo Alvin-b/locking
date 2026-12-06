@@ -13,6 +13,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
+import java.util.concurrent.Executors
 
 /**
  * Runs continuously in the background with ZERO network dependency.
@@ -23,10 +24,12 @@ class OfflineLeaseWatchdogService : Service() {
 
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var leaseStore: EncryptedLeaseStore
+    private val networkExecutor = Executors.newSingleThreadExecutor()
 
     private val checkRunnable = object : Runnable {
         override fun run() {
             evaluateOfflineLease()
+            networkExecutor.execute { synchronizeRemoteCommands() }
             handler.postDelayed(this, CHECK_INTERVAL_MS)
         }
     }
@@ -94,6 +97,46 @@ class OfflineLeaseWatchdogService : Service() {
         startActivity(lockIntent)
     }
 
+    private fun synchronizeRemoteCommands() {
+        val client = DeviceControlClient(applicationContext)
+        try {
+            val commands = client.synchronize()
+            for (command in commands) {
+                val lease = leaseStore.loadLease()
+                if (lease == null || !lease.integrityValid || lease.tamperLocked) {
+                    leaseStore.markTamperLocked()
+                    triggerKioskLockScreen()
+                    client.markRejected(command, "Device lease integrity check failed.")
+                    continue
+                }
+                when (command.action) {
+                    "LOCK" -> {
+                        leaseStore.applyRemoteLock(true)
+                        val dpm = getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+                        if (dpm.isDeviceOwnerApp(packageName)) dpm.lockNow()
+                        triggerKioskLockScreen()
+                        client.markApplied(command, "Device Owner lock applied.")
+                    }
+                    "UNLOCK" -> {
+                        leaseStore.applyRemoteLock(false, command.leaseUntilMs, command.seq)
+                        sendBroadcast(Intent(ACTION_REMOTE_UNLOCKED).setPackage(packageName))
+                        updateNotification("Device unlocked · lease extended")
+                        client.markApplied(command, "Remote unlock and lease applied.")
+                    }
+                    "GRACE_WARNING" -> {
+                        leaseStore.setGraceWarning()
+                        updateNotification("PAYGO reminder: ${command.reason.take(120)}")
+                        client.markApplied(command, "Grace warning recorded.")
+                    }
+                    else -> client.markRejected(command, "Unsupported command action.")
+                }
+            }
+        } catch (err: Exception) {
+            // Offline or transient server failures do not change the current lease state.
+            android.util.Log.w("KoraPayDPC", "Remote sync unavailable", err)
+        }
+    }
+
     private fun buildNotification(text: String): Notification {
         val mgr = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -121,6 +164,7 @@ class OfflineLeaseWatchdogService : Service() {
 
     override fun onDestroy() {
         handler.removeCallbacks(checkRunnable)
+        networkExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -128,6 +172,7 @@ class OfflineLeaseWatchdogService : Service() {
         private const val CHANNEL_ID = "korapay_paygo_guard"
         private const val NOTIFICATION_ID = 4091
         private const val CHECK_INTERVAL_MS = 30_000L
+        const val ACTION_REMOTE_UNLOCKED = "com.korapay.paygo.dpc.REMOTE_UNLOCKED"
 
         fun start(context: Context) {
             val intent = Intent(context, OfflineLeaseWatchdogService::class.java)

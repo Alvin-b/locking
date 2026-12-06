@@ -101,17 +101,18 @@ class EncryptedLeaseStore(context: Context) {
         imei: String,
         provisioningKeyHex: String,
         paidUntilMs: Long,
-        graceHours: Int
+        graceHours: Int,
+        leaseSeq: Long = 1L
     ) {
         val sealedKey = sealSecret(provisioningKeyHex)
-        val leaseSeq = 1L
+        val safeLeaseSeq = leaseSeq.coerceAtLeast(1L)
         val mac = computeStateMac(
             provisioningKeyHex,
             deviceId,
             imei,
             paidUntilMs,
             graceHours,
-            leaseSeq,
+            safeLeaseSeq,
             false,
             false
         )
@@ -121,7 +122,7 @@ class EncryptedLeaseStore(context: Context) {
             .putString("sealedKey", sealedKey)
             .putLong("paidUntilMs", paidUntilMs)
             .putInt("graceHours", graceHours)
-            .putLong("leaseSeq", leaseSeq)
+            .putLong("leaseSeq", safeLeaseSeq)
             .putLong("lastTrustedNowMs", System.currentTimeMillis())
             .putLong("lastElapsedMs", SystemClock.elapsedRealtime())
             .putString("lockState", "unlocked")
@@ -262,6 +263,37 @@ class EncryptedLeaseStore(context: Context) {
         }
         editor.apply()
         return lockoutSec
+    }
+
+    fun applyRemoteLock(locked: Boolean, paidUntilMs: Long? = null, commandSeq: Long = 0L) {
+        val lease = loadLease() ?: return
+        if (!lease.integrityValid || lease.tamperLocked) return
+        val updatedPaidUntil = paidUntilMs ?: lease.paidUntilMs
+        val updatedSeq = if (locked) lease.leaseSeq else maxOf(lease.leaseSeq + 1L, commandSeq)
+        val mac = computeStateMac(
+            lease.provisioningKeyHex,
+            lease.deviceId,
+            lease.imei,
+            updatedPaidUntil,
+            lease.graceHours,
+            updatedSeq,
+            locked,
+            false
+        )
+        prefs.edit()
+            .putLong("paidUntilMs", updatedPaidUntil)
+            .putLong("leaseSeq", updatedSeq)
+            .putBoolean("forceRemoteLock", locked)
+            .putBoolean("tamperLocked", false)
+            .putString("lockState", if (locked) "locked" else "unlocked")
+            .putString("stateMac", mac)
+            .apply()
+    }
+
+    fun setGraceWarning() {
+        val lease = loadLease() ?: return
+        if (!lease.integrityValid || lease.tamperLocked) return
+        prefs.edit().putString("lockState", "grace_warning").apply()
     }
 
     private fun computeStateMac(

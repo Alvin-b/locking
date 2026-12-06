@@ -6,16 +6,28 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import { GoogleGenAI, Type } from '@google/genai';
+import {
+  acknowledgeDeviceCommand,
+  authenticateDpc,
+  claimEnrollment,
+  createEnrollmentBundle,
+  enqueueDeviceCommand,
+  fetchPendingCommands,
+  generateOfflineUnlockPin,
+  recordDpcHeartbeat,
+} from './device-control.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
-const EPHEMERAL_SIGNING_KEY = crypto.randomBytes(32).toString('hex');
 
 function getSigningSecret(): string {
   const configured = process.env.GATEWAY_SIGNING_SECRET?.trim();
-  return configured && configured.length >= 16 ? configured : EPHEMERAL_SIGNING_KEY;
+  if (!configured || configured.length < 32) {
+    throw new Error('GATEWAY_SIGNING_SECRET must be configured with at least 32 characters.');
+  }
+  return configured;
 }
 
 let firebaseWebApiKey = '';
@@ -52,7 +64,8 @@ const rateBuckets = new Map<string, { count: number; resetAt: number }>();
 
 function rateLimit(maxPerMinute: number) {
   return (req: AuthedRequest, res: Response, next: NextFunction) => {
-    const key = `${req.path}:${req.caller?.uid || req.ip || 'anon'}`;
+    const deviceId = String(req.params?.deviceId ?? req.headers['x-device-id'] ?? '');
+    const key = `${req.path}:${req.caller?.uid || deviceId || req.ip || 'anon'}`;
     const now = Date.now();
     const bucket = rateBuckets.get(key);
     if (!bucket || bucket.resetAt <= now) {
@@ -299,6 +312,7 @@ function formatSmsMessage(params: {
 }
 
 async function startServer() {
+  if (process.env.NODE_ENV === 'production') getSigningSecret();
   const app = express();
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -311,6 +325,151 @@ async function startServer() {
   app.get('/api/health', (_req, res) => {
     res.json({ status: 'ok', timestamp: new Date().toISOString() });
   });
+
+  // One-time Android Device Owner enrollment token. The token itself is only
+  // embedded in the short-lived setup QR; the database stores its SHA-256 hash.
+  app.post(
+    '/api/devices/:deviceId/enrollment-qr',
+    verifyFirebaseAuth,
+    requireOperationalRole(['super_admin', 'risk_officer']),
+    rateLimit(10),
+    async (req: AuthedRequest, res: Response) => {
+      try {
+        const deviceId = String(req.params.deviceId ?? '').trim();
+        if (!/^[a-zA-Z0-9_-]{1,128}$/.test(deviceId)) {
+          res.status(400).json({ error: 'Invalid device ID.' });
+          return;
+        }
+        const bundle = await createEnrollmentBundle(deviceId, req.caller!.uid);
+        res.json(bundle);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Unable to create enrollment QR.';
+        console.error('DPC enrollment QR error:', message);
+        res.status(message.includes('Configure ') || message.includes('must use HTTPS') || message.includes('CHECKSUM') ? 503 : 500)
+          .json({ error: message });
+      }
+    }
+  );
+
+  // Called by the DPC during Android's managed-device provisioning flow.
+  app.post('/api/dpc/enroll', rateLimit(20), async (req: Request, res: Response) => {
+    try {
+      const enrollmentToken = String(req.body?.enrollmentToken ?? '');
+      const result = await claimEnrollment(enrollmentToken, {
+        model: String(req.body?.model ?? 'Android device'),
+        androidVersion: String(req.body?.androidVersion ?? ''),
+        appVersion: String(req.body?.appVersion ?? ''),
+      });
+      res.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Device enrollment failed.';
+      res.status(message.includes('invalid') || message.includes('expired') || message.includes('already') ? 401 : 500)
+        .json({ error: message });
+    }
+  });
+
+  function getDpcCredentials(req: Request): { deviceId: string; token: string } {
+    const deviceId = String(req.params.deviceId ?? req.headers['x-device-id'] ?? '').trim();
+    const authHeader = String(req.headers.authorization ?? '');
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    return { deviceId, token };
+  }
+
+  app.post('/api/dpc/:deviceId/heartbeat', rateLimit(120), async (req: Request, res: Response) => {
+    try {
+      const { deviceId, token } = getDpcCredentials(req);
+      if (!(await authenticateDpc(deviceId, token))) {
+        res.status(401).json({ error: 'Invalid device credential.' });
+        return;
+      }
+      await recordDpcHeartbeat(deviceId, req.body ?? {});
+      res.json({ ok: true, serverTimeMs: Date.now() });
+    } catch (err) {
+      console.error('DPC heartbeat error:', err);
+      res.status(503).json({ error: 'Device check-in could not be recorded.' });
+    }
+  });
+
+  app.get('/api/dpc/:deviceId/commands', rateLimit(120), async (req: Request, res: Response) => {
+    try {
+      const { deviceId, token } = getDpcCredentials(req);
+      if (!(await authenticateDpc(deviceId, token))) {
+        res.status(401).json({ error: 'Invalid device credential.' });
+        return;
+      }
+      const commands = await fetchPendingCommands(deviceId);
+      res.json({ commands, serverTimeMs: Date.now() });
+    } catch (err) {
+      console.error('DPC command polling error:', err);
+      res.status(503).json({ error: 'Commands could not be retrieved.' });
+    }
+  });
+
+  app.post('/api/dpc/:deviceId/commands/:commandId/ack', rateLimit(120), async (req: Request, res: Response) => {
+    try {
+      const { deviceId, token } = getDpcCredentials(req);
+      if (!(await authenticateDpc(deviceId, token))) {
+        res.status(401).json({ error: 'Invalid device credential.' });
+        return;
+      }
+      const outcome = String(req.body?.outcome ?? '');
+      if (!['applied', 'rejected', 'expired'].includes(outcome)) {
+        res.status(400).json({ error: 'Invalid command outcome.' });
+        return;
+      }
+      await acknowledgeDeviceCommand(deviceId, String(req.params.commandId), outcome as 'applied' | 'rejected' | 'expired', String(req.body?.detail ?? ''));
+      res.json({ ok: true });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Command acknowledgement failed.';
+      res.status(message.includes('not found') || message.includes('Invalid command') ? 404 : 503).json({ error: message });
+    }
+  });
+
+  // Operators create an auditable, signed command. The DPC polls for it and
+  // verifies the MAC before applying it locally.
+  app.post(
+    '/api/devices/:deviceId/command',
+    verifyFirebaseAuth,
+    requireOperationalRole(['super_admin', 'risk_officer']),
+    rateLimit(20),
+    async (req: AuthedRequest, res: Response) => {
+      try {
+        const deviceId = String(req.params.deviceId ?? '').trim();
+        const action = String(req.body?.action ?? '');
+        const reason = String(req.body?.reason ?? '').trim();
+        const leaseUntilMs = Math.round(Number(req.body?.leaseUntilMs ?? 0));
+        if (
+          !/^[a-zA-Z0-9_-]{1,128}$/.test(deviceId) ||
+          !['LOCK', 'UNLOCK', 'GRACE_WARNING'].includes(action) ||
+          reason.length < 8 || reason.length > 240 ||
+          (action === 'UNLOCK' && (!Number.isFinite(leaseUntilMs) || leaseUntilMs <= Date.now() || leaseUntilMs > Date.now() + 90 * 86_400_000))
+        ) {
+          res.status(400).json({ error: 'Valid device ID, command, and reason are required.' });
+          return;
+        }
+        if (action === 'UNLOCK' && req.caller!.role !== 'super_admin') {
+          res.status(403).json({ error: 'Remote unlock is an audited super-admin override until verified payment integration is enabled.' });
+          return;
+        }
+        const command = await enqueueDeviceCommand(
+          deviceId,
+          action as 'LOCK' | 'UNLOCK' | 'GRACE_WARNING',
+          reason,
+          {
+            uid: req.caller!.uid,
+            email: req.caller!.email,
+            role: req.caller!.role || 'unknown',
+          },
+          action === 'UNLOCK' ? leaseUntilMs : 0
+        );
+        res.status(202).json({ command });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Unable to queue device command.';
+        console.error('DPC command enqueue error:', message);
+        res.status(message.includes('not actively enrolled') ? 409 : 503).json({ error: message });
+      }
+    }
+  );
 
   // Real-Time Gemini AI Credit Risk & Fraud Assessment
   app.post(
@@ -601,13 +760,6 @@ async function startServer() {
     });
   });
 
-  function deriveDeviceProvisionKey(deviceId: string, imei: string): Buffer {
-    return crypto
-      .createHmac('sha256', getSigningSecret())
-      .update(`korapay-device-prov:${deviceId}:${imei}`)
-      .digest();
-  }
-
   // Cryptographic Counter-Bound 10-Digit Offline PAYGO Unlock Token Generator
   // Matches OfflineTokenVerifier.kt: [2-digit extensionDays][8-digit HMAC-SHA256 tag]
   app.post(
@@ -615,124 +767,29 @@ async function startServer() {
     verifyFirebaseAuth,
     requireOperationalRole(['super_admin', 'risk_officer', 'field_agent']),
     rateLimit(15),
-    (req: AuthedRequest, res: Response) => {
+    async (req: AuthedRequest, res: Response) => {
     const imei = String(req.body?.imei ?? '').trim();
     const deviceId = String(req.body?.deviceId ?? '').trim();
-    const leaseSeq = Math.max(0, Math.min(1_000_000, Math.round(Number(req.body?.leaseSeq ?? 1))));
-    const extensionDays = Math.max(1, Math.min(90, Math.round(Number(req.body?.extensionDays ?? 7))));
+    const leaseSeq = Math.round(Number(req.body?.leaseSeq ?? 1));
+    const extensionDays = Math.round(Number(req.body?.extensionDays ?? 7));
 
     if (!imei || imei.length < 8 || imei.length > 32 || !deviceId) {
       res.status(400).json({ error: 'Valid deviceId and IMEI required to generate unlock PIN.' });
       return;
     }
 
-    const nextSeq = leaseSeq + 1;
-    const provKey = deriveDeviceProvisionKey(deviceId, imei);
-    const digest = crypto
-      .createHmac('sha256', provKey)
-      .update(`${deviceId}:${imei}:${nextSeq}:${extensionDays}`)
-      .digest();
-
-    const intVal = digest.readInt32BE(0) & 0x7fffffff;
-    const tag8 = String(intVal % 100_000_000).padStart(8, '0');
-    const days2 = String(extensionDays).padStart(2, '0');
-    const raw10 = `${days2}${tag8}`;
-    const formattedPin = `${days2}-${tag8.slice(0, 4)}-${tag8.slice(4, 8)}`;
-    const offlineUnlockHash = crypto.createHash('sha256').update(raw10).digest('hex').slice(0, 24);
-
-    res.json({
-      unlockPin: formattedPin,
-      rawToken: raw10,
-      extensionDays,
-      nextLeaseSeq: nextSeq,
-      offlineUnlockHash,
-    });
-  });
-
-  // Issue Signed Offline Lock Lease (synced to device DPC while online; enforced locally offline)
-  app.post(
-    '/api/devices/issue-lease',
-    verifyFirebaseAuth,
-    requireOperationalRole(['super_admin', 'risk_officer', 'field_agent']),
-    rateLimit(30),
-    (req: AuthedRequest, res: Response) => {
-    const imei = String(req.body?.imei ?? '').trim();
-    const deviceId = String(req.body?.deviceId ?? '').trim();
-    const daysRemaining = Math.max(0, Math.min(365, Number(req.body?.daysRemaining ?? 7)));
-    const graceHours = Math.max(0, Math.min(720, Math.round(Number(req.body?.graceHours ?? 72))));
-    const leaseSeq = Math.max(1, Math.min(1_000_000, Math.round(Number(req.body?.leaseSeq ?? 1))));
-
-    if (!imei || imei.length < 8 || imei.length > 32 || !deviceId) {
-      res.status(400).json({ error: 'Valid deviceId and IMEI required to issue signed lease.' });
-      return;
+    try {
+      const result = await generateOfflineUnlockPin(deviceId, imei, leaseSeq, extensionDays, {
+        uid: req.caller!.uid,
+        email: req.caller!.email,
+        role: req.caller!.role || 'unknown',
+      });
+      res.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Offline unlock token generation failed.';
+      res.status(message.includes('not match') || message.includes('active Android') ? 409 : 400)
+        .json({ error: message });
     }
-
-    const paidUntilMs = Date.now() + Math.round(daysRemaining * 86_400_000);
-    const paidUntil = new Date(paidUntilMs).toISOString();
-    const provKey = deriveDeviceProvisionKey(deviceId, imei);
-    const leaseSignature = crypto
-      .createHmac('sha256', provKey)
-      .update(`lease:${deviceId}:${imei}:${paidUntil}:${graceHours}:${leaseSeq}`)
-      .digest('hex')
-      .slice(0, 32);
-
-    res.json({
-      deviceId,
-      imei,
-      paidUntil,
-      paidUntilMs,
-      graceHours,
-      leaseSeq,
-      leaseSignature,
-    });
-  });
-
-  // Android Zero-Touch / QR Provisioning Package Generator
-  app.post(
-    '/api/devices/enroll-package',
-    verifyFirebaseAuth,
-    requireOperationalRole(['super_admin', 'risk_officer', 'field_agent']),
-    rateLimit(20),
-    (req: AuthedRequest, res: Response) => {
-    const imei = String(req.body?.imei ?? '').trim();
-    const deviceId = String(req.body?.deviceId ?? '').trim();
-    const paidUntilStr = String(req.body?.paidUntil ?? '').trim();
-    const graceHours = Math.max(0, Math.min(720, Math.round(Number(req.body?.graceHours ?? 72))));
-    const leaseSeq = Math.max(1, Math.min(1_000_000, Math.round(Number(req.body?.leaseSeq ?? 1))));
-
-    if (!imei || imei.length < 8 || imei.length > 32 || !deviceId) {
-      res.status(400).json({ error: 'Valid deviceId and IMEI required for QR enrollment package.' });
-      return;
-    }
-
-    const provKeyHex = deriveDeviceProvisionKey(deviceId, imei).toString('hex');
-    const parsedPaidMs = paidUntilStr ? Date.parse(paidUntilStr) : NaN;
-    const paidUntilMs = Number.isFinite(parsedPaidMs) ? parsedPaidMs : Date.now() + 7 * 86_400_000;
-    const appOrigin = (process.env.APP_URL || '').trim() || `http://localhost:${PORT}`;
-
-    const qrPayload = {
-      'android.app.extra.PROVISIONING_DEVICE_ADMIN_COMPONENT_NAME':
-        'com.korapay.paygo.dpc/.PaygoDeviceAdminReceiver',
-      'android.app.extra.PROVISIONING_DEVICE_ADMIN_PACKAGE_DOWNLOAD_LOCATION':
-        `${appOrigin}/downloads/korapay-dpc-release.apk`,
-      'android.app.extra.PROVISIONING_LEAVE_ALL_SYSTEM_APPS_ENABLED': true,
-      'android.app.extra.PROVISIONING_SKIP_ENCRYPTION': false,
-      'android.app.extra.PROVISIONING_ADMIN_EXTRAS_BUNDLE': {
-        deviceId,
-        imei,
-        provisioningKeyHex: provKeyHex,
-        paidUntilMs,
-        graceHours,
-        leaseSeq,
-      },
-    };
-
-    res.json({
-      qrPayload,
-      provisioningKeyHex: provKeyHex,
-      adbCommand:
-        'adb install korapay-dpc-release.apk && adb shell dpm set-device-owner com.korapay.paygo.dpc/.PaygoDeviceAdminReceiver',
-    });
   });
 
   // Read On-Device Android DPC Source Files (strictly allowlisted)
@@ -752,6 +809,8 @@ async function startServer() {
       'app/src/main/java/com/korapay/paygo/dpc/OfflineTokenVerifier.kt',
       'app/src/main/java/com/korapay/paygo/dpc/LockScreenActivity.kt',
       'app/src/main/java/com/korapay/paygo/dpc/EncryptedLeaseStore.kt',
+      'app/src/main/java/com/korapay/paygo/dpc/DeviceCredentialStore.kt',
+      'app/src/main/java/com/korapay/paygo/dpc/DeviceControlClient.kt',
       'app/src/main/java/com/korapay/paygo/dpc/TamperDetector.kt',
     ];
 

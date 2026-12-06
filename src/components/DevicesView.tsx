@@ -16,11 +16,7 @@ import {
   Unlock,
 } from 'lucide-react';
 import type { LoanAccount, LockState, ManagedDevice, StaffUser } from '../types/paygo';
-import {
-  getAuthHeader,
-  updateDeviceLockState,
-  updateDeviceOfflineLease,
-} from '../services/paygoStore';
+import { getAuthHeader } from '../services/paygoStore';
 
 interface DevicesViewProps {
   devices: ManagedDevice[];
@@ -36,106 +32,6 @@ interface AgentSourceFile {
 
 const DEVICE_CATALOG_IMG = '/src/assets/images/device_android_paygo_1796555966988.jpg';
 
-// Browser-side Web Crypto HMAC-SHA256 matching OfflineTokenVerifier.kt for offline lock simulation
-async function verifyOfflineTokenLocally(params: {
-  rawToken: string;
-  deviceId: string;
-  imei: string;
-  currentLeaseSeq: number;
-  provisioningKeyHex: string;
-}): Promise<{ valid: boolean; extensionDays: number; nextSeq: number; reason: string }> {
-  const clean = params.rawToken.replace(/[-\s]/g, '').trim();
-  if (!/^\d{10}$/.test(clean)) {
-    return {
-      valid: false,
-      extensionDays: 0,
-      nextSeq: params.currentLeaseSeq,
-      reason: 'Token must be 10 digits (XX-XXXX-XXXX).',
-    };
-  }
-  const extensionDays = Number(clean.slice(0, 2));
-  if (extensionDays <= 0 || extensionDays > 90) {
-    return {
-      valid: false,
-      extensionDays: 0,
-      nextSeq: params.currentLeaseSeq,
-      reason: 'Invalid extension period.',
-    };
-  }
-
-  const keyBytes = new Uint8Array(params.provisioningKeyHex.length / 2);
-  for (let i = 0; i < keyBytes.length; i++) {
-    keyBytes[i] = parseInt(params.provisioningKeyHex.slice(i * 2, i * 2 + 2), 16);
-  }
-  const cryptoKey = await window.crypto.subtle.importKey(
-    'raw',
-    keyBytes,
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign']
-  );
-
-  const nextSeq = params.currentLeaseSeq + 1;
-  const payload = new TextEncoder().encode(
-    `${params.deviceId}:${params.imei}:${nextSeq}:${extensionDays}`
-  );
-  const sig = new Uint8Array(await window.crypto.subtle.sign('HMAC', cryptoKey, payload));
-  const intVal =
-    ((sig[0] & 0x7f) << 24) | ((sig[1] & 0xff) << 16) | ((sig[2] & 0xff) << 8) | (sig[3] & 0xff);
-  const expectedTag = String(intVal % 100_000_000).padStart(8, '0');
-  const suppliedTag = clean.slice(2, 10);
-
-  if (expectedTag !== suppliedTag) {
-    return {
-      valid: false,
-      extensionDays: 0,
-      nextSeq: params.currentLeaseSeq,
-      reason: 'Invalid or already consumed unlock token.',
-    };
-  }
-  return {
-    valid: true,
-    extensionDays,
-    nextSeq,
-    reason: `Verified offline via HMAC-SHA256. Extended lease by +${extensionDays} days (Seq #${nextSeq}).`,
-  };
-}
-
-// Deterministic visual matrix from payload digest for QR enrollment card
-function buildQrPreviewMatrix(seedText: string): boolean[][] {
-  const size = 21;
-  const grid: boolean[][] = Array.from({ length: size }, () => Array(size).fill(false));
-  const drawFinder = (r0: number, c0: number) => {
-    for (let r = 0; r < 7; r++) {
-      for (let c = 0; c < 7; c++) {
-        const border = r === 0 || r === 6 || c === 0 || c === 6;
-        const inner = r >= 2 && r <= 4 && c >= 2 && c <= 4;
-        grid[r0 + r][c0 + c] = border || inner;
-      }
-    }
-  };
-  drawFinder(0, 0);
-  drawFinder(0, size - 7);
-  drawFinder(size - 7, 0);
-
-  let hash = 2166136261;
-  for (let i = 0; i < seedText.length; i++) {
-    hash ^= seedText.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  for (let r = 0; r < size; r++) {
-    for (let c = 0; c < size; c++) {
-      const inFinder =
-        (r < 8 && c < 8) || (r < 8 && c >= size - 8) || (r >= size - 8 && c < 8);
-      if (inFinder) continue;
-      hash ^= (r * 31 + c * 17) & 0xff;
-      hash = Math.imul(hash, 16777619);
-      grid[r][c] = (hash & 1) === 1;
-    }
-  }
-  return grid;
-}
-
 export function DevicesView({ devices, loans, staff, onRefresh }: DevicesViewProps) {
   const [selectedId, setSelectedId] = useState<string>(devices[0]?.id || '');
   const [activePanel, setActivePanel] = useState<'control' | 'provisioning' | 'agent_code'>('control');
@@ -148,41 +44,33 @@ export function DevicesView({ devices, loans, staff, onRefresh }: DevicesViewPro
     nextLeaseSeq: number;
   } | null>(null);
 
-  // Offline Lock Watchdog Simulation State (runs 100% locally in browser when Airplane Mode is toggled)
+  // Local-only preview controls; these values are not device telemetry.
   const [deviceOfflineSim, setDeviceOfflineSim] = useState(false);
   const [simClockOffsetDays, setSimClockOffsetDays] = useState(0);
-  const [simLocalPaidUntilMs, setSimLocalPaidUntilMs] = useState<number | null>(null);
-  const [simLocalSeq, setSimLocalSeq] = useState<number | null>(null);
-  const [simProvKeyHex, setSimProvKeyHex] = useState<string | null>(null);
-  const [simTokenInput, setSimTokenInput] = useState('');
-  const [simStatusNote, setSimStatusNote] = useState<string | null>(null);
 
   // QR Provisioning & DPC Agent Source State
   const [enrollData, setEnrollData] = useState<{
     deviceId: string;
     qrJson: string;
+    qrCodeDataUrl?: string;
     adbCommand: string;
-    provisioningKeyHex: string;
+    expiresAt?: string;
   } | null>(null);
   const [agentFiles, setAgentFiles] = useState<AgentSourceFile[]>([]);
   const [selectedAgentPath, setSelectedAgentPath] = useState('OfflineLeaseWatchdogService.kt');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [imgError, setImgError] = useState(false);
 
   const selectedDevice = devices.find((d) => d.id === selectedId) || devices[0];
   const linkedLoan = selectedDevice ? loans.find((l) => l.id === selectedDevice.loanId) : undefined;
-  const canMutateLock = staff.role !== 'auditor';
+  const canMutateLock = staff.role === 'super_admin' || staff.role === 'risk_officer';
 
-  // Reset local simulator overrides when switching devices
+  // Reset local preview clock when switching devices
   useEffect(() => {
     setSimClockOffsetDays(0);
-    setSimLocalPaidUntilMs(null);
-    setSimLocalSeq(null);
-    setSimProvKeyHex(null);
-    setSimTokenInput('');
-    setSimStatusNote(null);
   }, [selectedDevice?.id]);
 
   // Load agent Kotlin source files when operator opens DPC Agent Code tab
@@ -204,56 +92,44 @@ export function DevicesView({ devices, loans, staff, onRefresh }: DevicesViewPro
   }, [activePanel, agentFiles.length]);
 
   const graceHours = (linkedLoan?.graceDays ?? 3) * 24;
-  const basePaidUntilMs =
-    simLocalPaidUntilMs ??
-    (selectedDevice?.paidUntil ? Date.parse(selectedDevice.paidUntil) : Date.now() + 7 * 86_400_000);
-  const effectiveLeaseSeq = simLocalSeq ?? (selectedDevice?.leaseSeq ?? 1);
+  const basePaidUntilMs = selectedDevice?.paidUntil
+    ? Date.parse(selectedDevice.paidUntil)
+    : Date.now() + 7 * 86_400_000;
+  const effectiveLeaseSeq = selectedDevice?.leaseSeq ?? 1;
   const simulatedNowMs = Date.now() + simClockOffsetDays * 86_400_000;
   const graceDeadlineMs = basePaidUntilMs + graceHours * 3_600_000;
 
-  // Offline watchdog evaluation matching OfflineLeaseWatchdogService.kt
+  // Preview only; the phone's lock state comes from the enrolled DPC check-in.
   const computedLocalLockState: LockState =
-    selectedDevice?.lockState === 'locked' && simLocalPaidUntilMs === null
-      ? 'locked'
-      : simulatedNowMs > graceDeadlineMs
+    simulatedNowMs > graceDeadlineMs
       ? 'locked'
       : simulatedNowMs > basePaidUntilMs
       ? 'grace_warning'
       : selectedDevice?.lockState ?? 'unlocked';
 
-  async function ensureProvisioningKey(device: ManagedDevice): Promise<string> {
-    if (simProvKeyHex && enrollData?.deviceId === device.id) return simProvKeyHex;
-    const headers = await getAuthHeader();
-    const resp = await fetch('/api/devices/enroll-package', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        deviceId: device.id,
-        imei: device.imei,
-        paidUntil: new Date(basePaidUntilMs).toISOString(),
-        graceHours,
-        leaseSeq: effectiveLeaseSeq,
-      }),
-    });
-    const data = await resp.json();
-    if (!resp.ok) throw new Error(data.error || 'Could not load device provisioning key.');
-    setSimProvKeyHex(data.provisioningKeyHex);
-    setEnrollData({
-      deviceId: device.id,
-      qrJson: JSON.stringify(data.qrPayload, null, 2),
-      adbCommand: data.adbCommand,
-      provisioningKeyHex: data.provisioningKeyHex,
-    });
-    return data.provisioningKeyHex as string;
-  }
-
   async function handleLockChange(device: ManagedDevice, nextState: LockState, reason: string) {
     setBusyId(device.id);
     setErrorMsg(null);
+    setSuccessMsg(null);
     try {
-      const loan = loans.find((l) => l.id === device.loanId);
-      await updateDeviceLockState(device, loan, nextState, reason, staff);
-      setSimLocalPaidUntilMs(null);
+      let leaseUntilMs = 0;
+      if (nextState === 'unlocked') {
+        const days = Number(window.prompt('Grant a device lease for how many days? (1–90)', '7'));
+        if (!Number.isInteger(days) || days < 1 || days > 90) {
+          throw new Error('Unlock cancelled. Enter a whole number of days from 1 to 90.');
+        }
+        leaseUntilMs = Date.now() + days * 86_400_000;
+      }
+      const action = nextState === 'locked' ? 'LOCK' : nextState === 'grace_warning' ? 'GRACE_WARNING' : 'UNLOCK';
+      const headers = await getAuthHeader();
+      const resp = await fetch(`/api/devices/${encodeURIComponent(device.id)}/command`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ action, reason, leaseUntilMs }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'Unable to queue device command.');
+      setSuccessMsg(`Command ${data.command?.seq ?? ''} queued. The enrolled phone must be online to receive it.`);
       await onRefresh();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to update remote device lock.');
@@ -265,35 +141,22 @@ export function DevicesView({ devices, loans, staff, onRefresh }: DevicesViewPro
   async function handleSyncSignedLease(device: ManagedDevice, days: number) {
     setBusyId(device.id);
     setErrorMsg(null);
+    setSuccessMsg(null);
     try {
       const headers = await getAuthHeader();
-      const nextSeq = (device.leaseSeq ?? 1) + 1;
-      const resp = await fetch('/api/devices/issue-lease', {
+      const leaseUntilMs = Date.now() + days * 86_400_000;
+      const resp = await fetch(`/api/devices/${encodeURIComponent(device.id)}/command`, {
         method: 'POST',
         headers,
         body: JSON.stringify({
-          deviceId: device.id,
-          imei: device.imei,
-          daysRemaining: days,
-          graceHours,
-          leaseSeq: nextSeq,
+          action: 'UNLOCK',
+          leaseUntilMs,
+          reason: `Super-admin approved a ${days}-day device lease extension.`,
         }),
       });
       const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || 'Could not issue signed offline lease.');
-
-      await updateDeviceOfflineLease(
-        device.id,
-        data.paidUntil,
-        data.leaseSeq,
-        data.leaseSignature,
-        'unlocked',
-        staff,
-        `Synced ${days}-day signed offline lock lease (Seq #${data.leaseSeq}) to ${device.model}`
-      );
-      setSimLocalPaidUntilMs(data.paidUntilMs);
-      setSimLocalSeq(data.leaseSeq);
-      setSimClockOffsetDays(0);
+      if (!resp.ok) throw new Error(data.error || 'Could not queue a signed lease extension.');
+      setSuccessMsg(`Lease extension queued as command ${data.command?.seq ?? ''}. The phone must check in to apply it.`);
       await onRefresh();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to sync signed lease.');
@@ -306,8 +169,6 @@ export function DevicesView({ devices, loans, staff, onRefresh }: DevicesViewPro
     setBusyId(device.id);
     setErrorMsg(null);
     try {
-      // Ensure local simulator also holds the device provisioning key before going offline
-      await ensureProvisioningKey(device);
       const headers = await getAuthHeader();
       const resp = await fetch('/api/devices/unlock-pin', {
         method: 'POST',
@@ -334,38 +195,26 @@ export function DevicesView({ devices, loans, staff, onRefresh }: DevicesViewPro
     }
   }
 
-  async function handleSimulateOfflineUnlock(e: React.FormEvent) {
-    e.preventDefault();
-    if (!selectedDevice) return;
-    setSimStatusNote(null);
-    try {
-      const provKey = simProvKeyHex || (await ensureProvisioningKey(selectedDevice));
-      const res = await verifyOfflineTokenLocally({
-        rawToken: simTokenInput,
-        deviceId: selectedDevice.id,
-        imei: selectedDevice.imei,
-        currentLeaseSeq: effectiveLeaseSeq,
-        provisioningKeyHex: provKey,
-      });
-      if (!res.valid) {
-        setSimStatusNote(res.reason);
-        return;
-      }
-      const newPaidUntil = Math.max(simulatedNowMs, basePaidUntilMs) + res.extensionDays * 86_400_000;
-      setSimLocalPaidUntilMs(newPaidUntil);
-      setSimLocalSeq(res.nextSeq);
-      setSimTokenInput('');
-      setSimStatusNote(res.reason);
-    } catch (err) {
-      setSimStatusNote(err instanceof Error ? err.message : 'Offline token verification failed.');
-    }
-  }
-
   async function handleLoadProvisioning(device: ManagedDevice) {
     setBusyId(device.id);
     setErrorMsg(null);
     try {
-      await ensureProvisioningKey(device);
+      const headers = await getAuthHeader();
+      const resp = await fetch(`/api/devices/${encodeURIComponent(device.id)}/enrollment-qr`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({}),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'Unable to create Android enrollment QR.');
+      const qrJson = JSON.stringify(data.qrPayload, null, 2);
+      setEnrollData({
+        deviceId: device.id,
+        qrJson,
+        qrCodeDataUrl: data.qrCodeDataUrl,
+        adbCommand: 'Use the QR code during Android Setup Wizard on a factory-reset, compatible device.',
+        expiresAt: data.expiresAt,
+      });
       setActivePanel('provisioning');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to generate QR enrollment package.');
@@ -399,9 +248,14 @@ export function DevicesView({ devices, loans, staff, onRefresh }: DevicesViewPro
           {errorMsg}
         </div>
       )}
+      {successMsg && (
+        <div className="px-4 py-3 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded-lg text-sm text-emerald-800 dark:text-emerald-200">
+          {successMsg}
+        </div>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        {/* Left: Enrolled Fleet Table */}
+              {/* Left: Enrolled Fleet Table */}
         <div className="lg:col-span-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
           <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
             <div>
@@ -501,7 +355,7 @@ export function DevicesView({ devices, loans, staff, onRefresh }: DevicesViewPro
                     : 'text-slate-600 dark:text-slate-400'
                 }`}
               >
-                Offline Lock & Control
+                Device Control & Preview
               </button>
               <button
                 type="button"
@@ -548,7 +402,7 @@ export function DevicesView({ devices, loans, staff, onRefresh }: DevicesViewPro
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                      On-Device Offline Lease Watchdog
+                      Local Preview (not live device telemetry)
                     </div>
                     <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
                       Paid Until: {new Date(basePaidUntilMs).toISOString().slice(0, 10)} · Grace:{' '}
@@ -566,14 +420,14 @@ export function DevicesView({ devices, loans, staff, onRefresh }: DevicesViewPro
                     }`}
                   >
                     <Plane className="w-3.5 h-3.5" />
-                    {deviceOfflineSim ? 'Device Offline (No SIM / Data)' : 'Device Online'}
+                    {deviceOfflineSim ? 'Preview: Offline' : 'Preview: Online'}
                   </button>
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
                   <div className="text-xs font-mono tabular-nums text-slate-600 dark:text-slate-300 inline-flex items-center gap-1.5">
                     <Clock className="w-3.5 h-3.5" />
-                    Device Clock: {new Date(simulatedNowMs).toISOString().slice(0, 10)} (
+                    Preview Clock: {new Date(simulatedNowMs).toISOString().slice(0, 10)} (
                     {simClockOffsetDays >= 0 ? `+${simClockOffsetDays}d` : `${simClockOffsetDays}d`})
                   </div>
                   <div className="flex items-center gap-1.5">
@@ -602,7 +456,6 @@ export function DevicesView({ devices, loans, staff, onRefresh }: DevicesViewPro
                       type="button"
                       onClick={() => {
                         setSimClockOffsetDays(0);
-                        setSimLocalPaidUntilMs(null);
                       }}
                       className="px-2 py-1 text-[11px] border border-slate-200 dark:border-slate-700 rounded hover:bg-white dark:hover:bg-slate-800"
                     >
@@ -631,7 +484,7 @@ export function DevicesView({ devices, loans, staff, onRefresh }: DevicesViewPro
                   )}
                 </div>
 
-                {/* Live Device Lock Screen (Supports Offline Unlock Entry!) */}
+                {/* Browser-only device status preview. */}
                 <div
                   className={`sm:col-span-7 rounded-md p-4 border flex flex-col justify-between min-h-[240px] ${
                     computedLocalLockState === 'locked'
@@ -642,60 +495,37 @@ export function DevicesView({ devices, loans, staff, onRefresh }: DevicesViewPro
                   }`}
                 >
                   <div className="flex items-center justify-between text-[11px] font-mono text-slate-400">
-                    <span>{deviceOfflineSim ? 'AIRPLANE MODE · NO DATA' : selectedDevice.simCarrier}</span>
-                    <span>DPC Watchdog</span>
+                    <span>{deviceOfflineSim ? 'PREVIEW · OFFLINE' : selectedDevice.simCarrier}</span>
+                    <span>Browser Preview</span>
                   </div>
 
                   {computedLocalLockState === 'locked' ? (
                     <div className="space-y-2.5 my-2">
                       <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-red-400">
                         <ShieldAlert className="w-4 h-4" />
-                        Locked {deviceOfflineSim ? '(Enforced Offline)' : '(Kiosk Mode)'}
+                        Preview: Locked
                       </div>
                       <p className="text-xs text-slate-300 leading-relaxed">
-                        Lease expired ({new Date(basePaidUntilMs).toISOString().slice(0, 10)}). Enter 10-digit PAYGO Unlock Token below to unlock without internet:
+                        Preview lease expired ({new Date(basePaidUntilMs).toISOString().slice(0, 10)}). Offline token entry and enforcement run on the enrolled Android handset, not in this dashboard.
                       </p>
-                      <form onSubmit={handleSimulateOfflineUnlock} className="flex gap-2">
-                        <input
-                          type="text"
-                          value={simTokenInput}
-                          onChange={(e) => setSimTokenInput(e.target.value)}
-                          placeholder="07-1234-5678"
-                          className="flex-1 px-2.5 py-1.5 text-xs font-mono bg-slate-900 border border-slate-700 rounded text-white"
-                        />
-                        <button
-                          type="submit"
-                          className="px-3 py-1.5 text-xs font-medium bg-teal-600 hover:bg-teal-700 rounded text-white whitespace-nowrap shrink-0"
-                        >
-                          Unlock Offline
-                        </button>
-                      </form>
-                      {simStatusNote && (
-                        <div className="text-[11px] text-amber-300">{simStatusNote}</div>
-                      )}
                     </div>
                   ) : computedLocalLockState === 'grace_warning' ? (
                     <div className="space-y-2 my-3">
                       <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-400">
                         <AlertTriangle className="w-4 h-4" />
-                        Offline Grace Period Active
+                        Preview: Grace Period
                       </div>
-                      <p className="text-xs text-slate-300 leading-relaxed">
-                        Paid lease expired on {new Date(basePaidUntilMs).toISOString().slice(0, 10)}. Local watchdog will lock device offline once {graceHours}h grace elapses.
-                      </p>
+                      <p className="text-xs text-slate-300 leading-relaxed">Preview only: the on-device watchdog controls the real handset after its grace period.</p>
                     </div>
                   ) : (
                     <div className="space-y-2 my-3">
                       <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-400">
                         <Unlock className="w-4 h-4" />
-                        Device Active & Unlocked
+                        Preview: Active
                       </div>
                       <p className="text-xs text-slate-300 leading-relaxed">
-                        Local lease valid through {new Date(basePaidUntilMs).toISOString().slice(0, 10)}. Monotonic watchdog armed for offline enforcement.
+                        Preview lease valid through {new Date(basePaidUntilMs).toISOString().slice(0, 10)}. Actual enforcement requires a successfully enrolled, tested Device Owner app.
                       </p>
-                      {simStatusNote && (
-                        <div className="text-[11px] text-emerald-300">{simStatusNote}</div>
-                      )}
                     </div>
                   )}
 
@@ -712,7 +542,7 @@ export function DevicesView({ devices, loans, staff, onRefresh }: DevicesViewPro
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                     <button
                       type="button"
-                      disabled={busyId === selectedDevice.id || deviceOfflineSim}
+                      disabled={busyId === selectedDevice.id}
                       onClick={() =>
                         handleLockChange(selectedDevice, 'locked', 'Manual remote lock issued by operator')
                       }
@@ -723,7 +553,7 @@ export function DevicesView({ devices, loans, staff, onRefresh }: DevicesViewPro
                     </button>
                     <button
                       type="button"
-                      disabled={busyId === selectedDevice.id || deviceOfflineSim}
+                      disabled={busyId === selectedDevice.id}
                       onClick={() =>
                         handleLockChange(
                           selectedDevice,
@@ -738,7 +568,7 @@ export function DevicesView({ devices, loans, staff, onRefresh }: DevicesViewPro
                     </button>
                     <button
                       type="button"
-                      disabled={busyId === selectedDevice.id || deviceOfflineSim}
+                      disabled={busyId === selectedDevice.id}
                       onClick={() =>
                         handleLockChange(selectedDevice, 'unlocked', 'Remote unlock issued by operator')
                       }
@@ -749,12 +579,13 @@ export function DevicesView({ devices, loans, staff, onRefresh }: DevicesViewPro
                     </button>
                     <button
                       type="button"
-                      disabled={busyId === selectedDevice.id || deviceOfflineSim}
+                      disabled={busyId === selectedDevice.id || staff.role !== 'super_admin'}
+                      title="Only super-admins can issue manual device lease overrides."
                       onClick={() => handleSyncSignedLease(selectedDevice, 7)}
                       className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40"
                     >
                       <Clock className="w-3.5 h-3.5" />
-                      Sync 7d Lease
+                      Super-admin 7d Lease Override
                     </button>
                   </div>
 
@@ -822,22 +653,15 @@ export function DevicesView({ devices, loans, staff, onRefresh }: DevicesViewPro
               {enrollData && (
                 <div className="grid grid-cols-1 sm:grid-cols-12 gap-4 items-start">
                   <div className="sm:col-span-4 p-4 bg-white border border-slate-200 rounded-md flex flex-col items-center gap-2">
-                    <svg
-                      viewBox="0 0 21 21"
-                      className="w-36 h-36 text-slate-900"
-                      shapeRendering="crispEdges"
-                    >
-                      {buildQrPreviewMatrix(enrollData.qrJson).map((row, r) =>
-                        row.map(
-                          (filled, c) =>
-                            filled && (
-                              <rect key={`${r}-${c}`} x={c} y={r} width={1} height={1} fill="currentColor" />
-                            )
-                        )
-                      )}
-                    </svg>
+                    {enrollData.qrCodeDataUrl ? (
+                      <img src={enrollData.qrCodeDataUrl} alt="Android device provisioning QR code" className="w-36 h-36" />
+                    ) : (
+                      <div className="w-36 h-36 flex items-center justify-center text-center text-xs text-red-700">
+                        No valid provisioning QR available. Generate a new enrollment package.
+                      </div>
+                    )}
                     <span className="text-[11px] font-mono text-slate-500 text-center">
-                      IMEI {selectedDevice.imei}
+                      {enrollData.expiresAt ? `Expires ${new Date(enrollData.expiresAt).toLocaleString()}` : `Device ${selectedDevice.id}`}
                     </span>
                   </div>
 
