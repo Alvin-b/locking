@@ -1,0 +1,264 @@
+{
+  "entities": {
+    "StaffUser": {
+      "title": "StaffUser",
+      "description": "Administrative and operational user profile with RBAC role assignment.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "role": {
+          "type": "string",
+          "enum": ["super_admin", "risk_officer", "field_agent", "auditor"],
+          "maxLength": 32
+        },
+        "region": { "type": "string", "maxLength": 64 },
+        "status": {
+          "type": "string",
+          "enum": ["active", "suspended"],
+          "maxLength": 24
+        },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "role", "region", "status", "createdAt", "updatedAt"]
+    },
+    "LoanAccount": {
+      "title": "LoanAccount",
+      "description": "PAYGO smartphone financing account and repayment schedule state.",
+      "type": "object",
+      "properties": {
+        "loanCode": { "type": "string", "maxLength": 40 },
+        "borrowerName": { "type": "string", "maxLength": 120 },
+        "region": { "type": "string", "maxLength": 64 },
+        "currency": { "type": "string", "maxLength": 12 },
+        "deviceId": { "type": "string", "maxLength": 128 },
+        "deviceModel": { "type": "string", "maxLength": 80 },
+        "imeiLast4": { "type": "string", "maxLength": 8 },
+        "principalAmount": { "type": "number" },
+        "downPaymentAmount": { "type": "number" },
+        "totalPayable": { "type": "number" },
+        "amountPaid": { "type": "number" },
+        "remainingBalance": { "type": "number" },
+        "installmentAmount": { "type": "number" },
+        "cadence": { "type": "string", "enum": ["daily", "weekly", "monthly"], "maxLength": 20 },
+        "nextDueDate": { "type": "string", "maxLength": 40 },
+        "daysOverdue": { "type": "integer" },
+        "graceDays": { "type": "integer" },
+        "status": {
+          "type": "string",
+          "enum": ["active", "grace_warning", "overdue", "locked", "paid_off"],
+          "maxLength": 24
+        },
+        "creditScore": { "type": "integer" },
+        "fraudScore": { "type": "integer" },
+        "riskTier": { "type": "string", "enum": ["Low", "Moderate", "High", "Critical"], "maxLength": 20 },
+        "assignedAgentId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "loanCode", "borrowerName", "region", "currency", "deviceId", "deviceModel",
+        "imeiLast4", "principalAmount", "downPaymentAmount", "totalPayable",
+        "amountPaid", "remainingBalance", "installmentAmount", "cadence",
+        "nextDueDate", "daysOverdue", "graceDays", "status", "creditScore",
+        "fraudScore", "riskTier", "assignedAgentId", "createdAt", "updatedAt"
+      ]
+    },
+    "BorrowerPII": {
+      "title": "BorrowerPII",
+      "description": "End-to-end encrypted borrower sensitive PII isolated from general loan views.",
+      "type": "object",
+      "properties": {
+        "loanId": { "type": "string", "maxLength": 128 },
+        "ownerAgentId": { "type": "string", "maxLength": 128 },
+        "encryptedPayload": { "type": "string", "maxLength": 4096 },
+        "iv": { "type": "string", "maxLength": 128 },
+        "keyFingerprint": { "type": "string", "maxLength": 64 },
+        "maskedNationalId": { "type": "string", "maxLength": 32 },
+        "maskedPhone": { "type": "string", "maxLength": 32 },
+        "kycStatus": { "type": "string", "enum": ["pending", "verified", "flagged", "rejected"], "maxLength": 24 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "loanId", "ownerAgentId", "encryptedPayload", "iv", "keyFingerprint",
+        "maskedNationalId", "maskedPhone", "kycStatus", "createdAt", "updatedAt"
+      ]
+    },
+    "ManagedDevice": {
+      "title": "ManagedDevice",
+      "description": "Enrolled Android or iOS smartphone with automated PAYGO locking state.",
+      "type": "object",
+      "properties": {
+        "imei": { "type": "string", "maxLength": 32 },
+        "model": { "type": "string", "maxLength": 80 },
+        "osPlatform": { "type": "string", "enum": ["Android", "iOS"], "maxLength": 16 },
+        "loanId": { "type": "string", "maxLength": 128 },
+        "borrowerName": { "type": "string", "maxLength": 120 },
+        "lockState": { "type": "string", "enum": ["unlocked", "grace_warning", "locked"], "maxLength": 24 },
+        "enrollmentMethod": { "type": "string", "enum": ["ZeroTouch", "KnoxGuard", "DEP_MDM"], "maxLength": 32 },
+        "lastHeartbeat": { "type": "string", "maxLength": 48 },
+        "batteryPct": { "type": "integer" },
+        "simCarrier": { "type": "string", "maxLength": 40 },
+        "offlineUnlockHash": { "type": "string", "maxLength": 128 },
+        "autoLockEnabled": { "type": "boolean" },
+        "assignedAgentId": { "type": "string", "maxLength": 128 },
+        "paidUntil": { "type": "string", "maxLength": 48 },
+        "leaseSeq": { "type": "integer" },
+        "leaseSignature": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "imei", "model", "osPlatform", "loanId", "borrowerName", "lockState",
+        "enrollmentMethod", "lastHeartbeat", "batteryPct", "simCarrier",
+        "offlineUnlockHash", "autoLockEnabled", "assignedAgentId", "createdAt", "updatedAt"
+      ]
+    },
+    "RepaymentTransaction": {
+      "title": "RepaymentTransaction",
+      "description": "Mobile money or offline-synced repayment transaction record.",
+      "type": "object",
+      "properties": {
+        "loanId": { "type": "string", "maxLength": 128 },
+        "deviceId": { "type": "string", "maxLength": 128 },
+        "borrowerName": { "type": "string", "maxLength": 120 },
+        "gateway": {
+          "type": "string",
+          "enum": ["M-Pesa", "MTN MoMo", "Airtel Money", "Wave", "Cash Voucher"],
+          "maxLength": 32
+        },
+        "amount": { "type": "number" },
+        "currency": { "type": "string", "maxLength": 12 },
+        "msisdnMasked": { "type": "string", "maxLength": 32 },
+        "externalRef": { "type": "string", "maxLength": 64 },
+        "receiptSignature": { "type": "string", "maxLength": 128 },
+        "syncMode": { "type": "string", "enum": ["online", "offline_synced"], "maxLength": 24 },
+        "status": { "type": "string", "enum": ["settled", "reversed"], "maxLength": 24 },
+        "recordedByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "loanId", "deviceId", "borrowerName", "gateway", "amount", "currency",
+        "msisdnMasked", "externalRef", "receiptSignature", "syncMode", "status",
+        "recordedByUid", "createdAt"
+      ]
+    },
+    "KycApplication": {
+      "title": "KycApplication",
+      "description": "Borrower KYC verification and real-time Gemini AI credit & fraud assessment record.",
+      "type": "object",
+      "properties": {
+        "applicantName": { "type": "string", "maxLength": 120 },
+        "region": { "type": "string", "maxLength": 64 },
+        "deviceModel": { "type": "string", "maxLength": 80 },
+        "requestedAmount": { "type": "number" },
+        "downPaymentPct": { "type": "number" },
+        "monthlyIncome": { "type": "number" },
+        "simAgeMonths": { "type": "integer" },
+        "momoTxVolume90d": { "type": "number" },
+        "encryptedKycBundle": { "type": "string", "maxLength": 4096 },
+        "iv": { "type": "string", "maxLength": 128 },
+        "kycStatus": {
+          "type": "string",
+          "enum": ["pending", "ai_assessed", "approved", "flagged_fraud", "rejected"],
+          "maxLength": 24
+        },
+        "aiCreditScore": { "type": "integer" },
+        "aiFraudProbability": { "type": "integer" },
+        "aiRiskTier": { "type": "string", "enum": ["Low", "Moderate", "High", "Critical"], "maxLength": 20 },
+        "aiFraudSignals": { "type": "array", "maxLength": 10 },
+        "aiSummary": { "type": "string", "maxLength": 1000 },
+        "submittedByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "applicantName", "region", "deviceModel", "requestedAmount", "downPaymentPct",
+        "monthlyIncome", "simAgeMonths", "momoTxVolume90d", "encryptedKycBundle", "iv",
+        "kycStatus", "aiCreditScore", "aiFraudProbability", "aiRiskTier",
+        "aiFraudSignals", "aiSummary", "submittedByUid", "createdAt", "updatedAt"
+      ]
+    },
+    "SmsReminder": {
+      "title": "SmsReminder",
+      "description": "Localized SMS payment reminder log dispatched to borrowers.",
+      "type": "object",
+      "properties": {
+        "loanId": { "type": "string", "maxLength": 128 },
+        "borrowerName": { "type": "string", "maxLength": 120 },
+        "recipientMasked": { "type": "string", "maxLength": 32 },
+        "language": { "type": "string", "enum": ["en", "sw", "fr", "ha"], "maxLength": 8 },
+        "templateType": {
+          "type": "string",
+          "enum": ["upcoming_due", "due_today", "grace_warning", "pre_lock_final", "payment_receipt"],
+          "maxLength": 32
+        },
+        "messageBody": { "type": "string", "maxLength": 500 },
+        "deliveryStatus": { "type": "string", "enum": ["delivered", "queued", "failed"], "maxLength": 24 },
+        "triggeredByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "loanId", "borrowerName", "recipientMasked", "language", "templateType",
+        "messageBody", "deliveryStatus", "triggeredByUid", "createdAt"
+      ]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable append-only operational and security audit event.",
+      "type": "object",
+      "properties": {
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "actorEmail": { "type": "string", "maxLength": 200 },
+        "actorRole": { "type": "string", "maxLength": 32 },
+        "action": { "type": "string", "maxLength": 80 },
+        "targetCollection": { "type": "string", "maxLength": 64 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "summary": { "type": "string", "maxLength": 500 },
+        "payloadDigest": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "actorUid", "actorEmail", "actorRole", "action",
+        "targetCollection", "targetId", "summary", "payloadDigest", "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/StaffUser" },
+      "description": "Staff user RBAC roles and profiles."
+    },
+    "/loans/{loanId}": {
+      "schema": { "$ref": "#/entities/LoanAccount" },
+      "description": "PAYGO loan accounts and repayment schedule summaries."
+    },
+    "/borrower_pii/{loanId}": {
+      "schema": { "$ref": "#/entities/BorrowerPII" },
+      "description": "AES-256-GCM encrypted borrower PII records."
+    },
+    "/devices/{deviceId}": {
+      "schema": { "$ref": "#/entities/ManagedDevice" },
+      "description": "Managed PAYGO Android/iOS device fleet and lock statuses."
+    },
+    "/payments/{paymentId}": {
+      "schema": { "$ref": "#/entities/RepaymentTransaction" },
+      "description": "Mobile money and offline-synced payment transactions."
+    },
+    "/kyc_applications/{applicationId}": {
+      "schema": { "$ref": "#/entities/KycApplication" },
+      "description": "KYC applications with real-time AI credit and fraud scoring."
+    },
+    "/sms_reminders/{reminderId}": {
+      "schema": { "$ref": "#/entities/SmsReminder" },
+      "description": "Automated and manual SMS payment reminders."
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable append-only system audit trail."
+    }
+  }
+}

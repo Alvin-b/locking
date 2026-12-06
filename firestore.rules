@@ -1,0 +1,416 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedAdmin() {
+      return isSignedIn() && request.auth.token.email == 'zeekerke003@gmail.com';
+    }
+
+    function userDocExists() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userRole() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role;
+    }
+
+    function userStatus() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status;
+    }
+
+    function isActiveStaff() {
+      return isSignedIn() && (
+        isBootstrappedAdmin() ||
+        (userDocExists() && userStatus() == 'active' && userRole() in ['super_admin', 'risk_officer', 'field_agent', 'auditor'])
+      );
+    }
+
+    function isSuperAdmin() {
+      return isSignedIn() && (
+        isBootstrappedAdmin() ||
+        (userDocExists() && userStatus() == 'active' && userRole() == 'super_admin')
+      );
+    }
+
+    function isRiskOrAdmin() {
+      return isSignedIn() && (
+        isBootstrappedAdmin() ||
+        (userDocExists() && userStatus() == 'active' && userRole() in ['super_admin', 'risk_officer'])
+      );
+    }
+
+    function isPortfolioViewer() {
+      return isSignedIn() && (
+        isBootstrappedAdmin() ||
+        (userDocExists() && userStatus() == 'active' && userRole() in ['super_admin', 'risk_officer', 'auditor'])
+      );
+    }
+
+    function isValidStaffUser(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'region', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'region', 'status', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.role is string && data.role.size() <= 32 && data.role in ['super_admin', 'risk_officer', 'field_agent', 'auditor']
+        && data.region is string && data.region.size() >= 1 && data.region.size() <= 64
+        && data.status is string && data.status.size() <= 24 && data.status in ['active', 'suspended']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLoanAccount(data) {
+      return data.keys().hasAll([
+          'loanCode', 'borrowerName', 'region', 'currency', 'deviceId', 'deviceModel',
+          'imeiLast4', 'principalAmount', 'downPaymentAmount', 'totalPayable',
+          'amountPaid', 'remainingBalance', 'installmentAmount', 'cadence',
+          'nextDueDate', 'daysOverdue', 'graceDays', 'status', 'creditScore',
+          'fraudScore', 'riskTier', 'assignedAgentId', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'loanCode', 'borrowerName', 'region', 'currency', 'deviceId', 'deviceModel',
+          'imeiLast4', 'principalAmount', 'downPaymentAmount', 'totalPayable',
+          'amountPaid', 'remainingBalance', 'installmentAmount', 'cadence',
+          'nextDueDate', 'daysOverdue', 'graceDays', 'status', 'creditScore',
+          'fraudScore', 'riskTier', 'assignedAgentId', 'createdAt', 'updatedAt'
+        ])
+        && data.loanCode is string && data.loanCode.size() >= 3 && data.loanCode.size() <= 40
+        && data.borrowerName is string && data.borrowerName.size() >= 2 && data.borrowerName.size() <= 120
+        && data.region is string && data.region.size() >= 2 && data.region.size() <= 64
+        && data.currency is string && data.currency.size() >= 3 && data.currency.size() <= 12
+        && data.deviceId is string && data.deviceId.size() >= 2 && data.deviceId.size() <= 128
+        && data.deviceModel is string && data.deviceModel.size() >= 2 && data.deviceModel.size() <= 80
+        && data.imeiLast4 is string && data.imeiLast4.size() == 4
+        && data.principalAmount is number && data.principalAmount > 0 && data.principalAmount <= 100000
+        && data.downPaymentAmount is number && data.downPaymentAmount >= 0
+        && data.totalPayable is number && data.totalPayable > 0
+        && data.amountPaid is number && data.amountPaid >= 0
+        && data.remainingBalance is number && data.remainingBalance >= 0
+        && data.installmentAmount is number && data.installmentAmount > 0
+        && data.cadence is string && data.cadence.size() <= 20 && data.cadence in ['daily', 'weekly', 'monthly']
+        && data.nextDueDate is string && data.nextDueDate.size() >= 4 && data.nextDueDate.size() <= 40
+        && data.daysOverdue is int && data.daysOverdue >= 0 && data.daysOverdue <= 3650
+        && data.graceDays is int && data.graceDays >= 0 && data.graceDays <= 90
+        && data.status is string && data.status.size() <= 24 && data.status in ['active', 'grace_warning', 'overdue', 'locked', 'paid_off']
+        && data.creditScore is int && data.creditScore >= 300 && data.creditScore <= 850
+        && data.fraudScore is int && data.fraudScore >= 0 && data.fraudScore <= 100
+        && data.riskTier is string && data.riskTier.size() <= 20 && data.riskTier in ['Low', 'Moderate', 'High', 'Critical']
+        && data.assignedAgentId is string && data.assignedAgentId.size() >= 1 && data.assignedAgentId.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBorrowerPII(data) {
+      return data.keys().hasAll([
+          'loanId', 'ownerAgentId', 'encryptedPayload', 'iv', 'keyFingerprint',
+          'maskedNationalId', 'maskedPhone', 'kycStatus', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'loanId', 'ownerAgentId', 'encryptedPayload', 'iv', 'keyFingerprint',
+          'maskedNationalId', 'maskedPhone', 'kycStatus', 'createdAt', 'updatedAt'
+        ])
+        && data.loanId is string && data.loanId.size() >= 1 && data.loanId.size() <= 128
+        && data.ownerAgentId is string && data.ownerAgentId.size() >= 1 && data.ownerAgentId.size() <= 128
+        && data.encryptedPayload is string && data.encryptedPayload.size() >= 8 && data.encryptedPayload.size() <= 4096
+        && data.iv is string && data.iv.size() >= 8 && data.iv.size() <= 128
+        && data.keyFingerprint is string && data.keyFingerprint.size() >= 4 && data.keyFingerprint.size() <= 64
+        && data.maskedNationalId is string && data.maskedNationalId.size() >= 4 && data.maskedNationalId.size() <= 32
+        && data.maskedPhone is string && data.maskedPhone.size() >= 4 && data.maskedPhone.size() <= 32
+        && data.kycStatus is string && data.kycStatus.size() <= 24 && data.kycStatus in ['pending', 'verified', 'flagged', 'rejected']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidManagedDevice(data) {
+      return data.keys().hasAll([
+          'imei', 'model', 'osPlatform', 'loanId', 'borrowerName', 'lockState',
+          'enrollmentMethod', 'lastHeartbeat', 'batteryPct', 'simCarrier',
+          'offlineUnlockHash', 'autoLockEnabled', 'assignedAgentId', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'imei', 'model', 'osPlatform', 'loanId', 'borrowerName', 'lockState',
+          'enrollmentMethod', 'lastHeartbeat', 'batteryPct', 'simCarrier',
+          'offlineUnlockHash', 'autoLockEnabled', 'assignedAgentId',
+          'paidUntil', 'leaseSeq', 'leaseSignature', 'createdAt', 'updatedAt'
+        ])
+        && data.imei is string && data.imei.size() >= 8 && data.imei.size() <= 32
+        && data.model is string && data.model.size() >= 2 && data.model.size() <= 80
+        && data.osPlatform is string && data.osPlatform.size() <= 16 && data.osPlatform in ['Android', 'iOS']
+        && data.loanId is string && data.loanId.size() >= 1 && data.loanId.size() <= 128
+        && data.borrowerName is string && data.borrowerName.size() >= 2 && data.borrowerName.size() <= 120
+        && data.lockState is string && data.lockState.size() <= 24 && data.lockState in ['unlocked', 'grace_warning', 'locked']
+        && data.enrollmentMethod is string && data.enrollmentMethod.size() <= 32 && data.enrollmentMethod in ['ZeroTouch', 'KnoxGuard', 'DEP_MDM']
+        && data.lastHeartbeat is string && data.lastHeartbeat.size() >= 4 && data.lastHeartbeat.size() <= 48
+        && data.batteryPct is int && data.batteryPct >= 0 && data.batteryPct <= 100
+        && data.simCarrier is string && data.simCarrier.size() >= 2 && data.simCarrier.size() <= 40
+        && data.offlineUnlockHash is string && data.offlineUnlockHash.size() >= 6 && data.offlineUnlockHash.size() <= 128
+        && data.autoLockEnabled is bool
+        && data.assignedAgentId is string && data.assignedAgentId.size() >= 1 && data.assignedAgentId.size() <= 128
+        && (!('paidUntil' in data) || (data.paidUntil is string && data.paidUntil.size() >= 4 && data.paidUntil.size() <= 48))
+        && (!('leaseSeq' in data) || (data.leaseSeq is int && data.leaseSeq >= 0 && data.leaseSeq <= 1000000))
+        && (!('leaseSignature' in data) || (data.leaseSignature is string && data.leaseSignature.size() >= 6 && data.leaseSignature.size() <= 128))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPayment(data) {
+      return data.keys().hasAll([
+          'loanId', 'deviceId', 'borrowerName', 'gateway', 'amount', 'currency',
+          'msisdnMasked', 'externalRef', 'receiptSignature', 'syncMode', 'status',
+          'recordedByUid', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'loanId', 'deviceId', 'borrowerName', 'gateway', 'amount', 'currency',
+          'msisdnMasked', 'externalRef', 'receiptSignature', 'syncMode', 'status',
+          'recordedByUid', 'createdAt'
+        ])
+        && data.loanId is string && data.loanId.size() >= 1 && data.loanId.size() <= 128
+        && data.deviceId is string && data.deviceId.size() >= 1 && data.deviceId.size() <= 128
+        && data.borrowerName is string && data.borrowerName.size() >= 2 && data.borrowerName.size() <= 120
+        && data.gateway is string && data.gateway.size() <= 32 && data.gateway in ['M-Pesa', 'MTN MoMo', 'Airtel Money', 'Wave', 'Cash Voucher']
+        && data.amount is number && data.amount > 0 && data.amount <= 50000
+        && data.currency is string && data.currency.size() >= 3 && data.currency.size() <= 12
+        && data.msisdnMasked is string && data.msisdnMasked.size() >= 4 && data.msisdnMasked.size() <= 32
+        && data.externalRef is string && data.externalRef.size() >= 4 && data.externalRef.size() <= 64
+        && data.receiptSignature is string && data.receiptSignature.size() >= 8 && data.receiptSignature.size() <= 128
+        && data.syncMode is string && data.syncMode.size() <= 24 && data.syncMode in ['online', 'offline_synced']
+        && data.status is string && data.status.size() <= 24 && data.status in ['settled', 'reversed']
+        && data.recordedByUid is string && data.recordedByUid.size() >= 1 && data.recordedByUid.size() <= 128
+        && data.createdAt is timestamp;
+    }
+
+    function isValidKycApplication(data) {
+      return data.keys().hasAll([
+          'applicantName', 'region', 'deviceModel', 'requestedAmount', 'downPaymentPct',
+          'monthlyIncome', 'simAgeMonths', 'momoTxVolume90d', 'encryptedKycBundle', 'iv',
+          'kycStatus', 'aiCreditScore', 'aiFraudProbability', 'aiRiskTier',
+          'aiFraudSignals', 'aiSummary', 'submittedByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'applicantName', 'region', 'deviceModel', 'requestedAmount', 'downPaymentPct',
+          'monthlyIncome', 'simAgeMonths', 'momoTxVolume90d', 'encryptedKycBundle', 'iv',
+          'kycStatus', 'aiCreditScore', 'aiFraudProbability', 'aiRiskTier',
+          'aiFraudSignals', 'aiSummary', 'submittedByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.applicantName is string && data.applicantName.size() >= 2 && data.applicantName.size() <= 120
+        && data.region is string && data.region.size() >= 2 && data.region.size() <= 64
+        && data.deviceModel is string && data.deviceModel.size() >= 2 && data.deviceModel.size() <= 80
+        && data.requestedAmount is number && data.requestedAmount > 0 && data.requestedAmount <= 50000
+        && data.downPaymentPct is number && data.downPaymentPct >= 0 && data.downPaymentPct <= 100
+        && data.monthlyIncome is number && data.monthlyIncome >= 0
+        && data.simAgeMonths is int && data.simAgeMonths >= 0 && data.simAgeMonths <= 600
+        && data.momoTxVolume90d is number && data.momoTxVolume90d >= 0
+        && data.encryptedKycBundle is string && data.encryptedKycBundle.size() >= 8 && data.encryptedKycBundle.size() <= 4096
+        && data.iv is string && data.iv.size() >= 8 && data.iv.size() <= 128
+        && data.kycStatus is string && data.kycStatus.size() <= 24 && data.kycStatus in ['pending', 'ai_assessed', 'approved', 'flagged_fraud', 'rejected']
+        && data.aiCreditScore is int && data.aiCreditScore >= 300 && data.aiCreditScore <= 850
+        && data.aiFraudProbability is int && data.aiFraudProbability >= 0 && data.aiFraudProbability <= 100
+        && data.aiRiskTier is string && data.aiRiskTier.size() <= 20 && data.aiRiskTier in ['Low', 'Moderate', 'High', 'Critical']
+        && data.aiFraudSignals is list && data.aiFraudSignals.size() <= 10
+        && (data.aiFraudSignals.size() == 0 || (data.aiFraudSignals[0] is string && data.aiFraudSignals[0].size() <= 200))
+        && data.aiSummary is string && data.aiSummary.size() <= 1000
+        && data.submittedByUid is string && data.submittedByUid.size() >= 1 && data.submittedByUid.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSmsReminder(data) {
+      return data.keys().hasAll([
+          'loanId', 'borrowerName', 'recipientMasked', 'language', 'templateType',
+          'messageBody', 'deliveryStatus', 'triggeredByUid', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'loanId', 'borrowerName', 'recipientMasked', 'language', 'templateType',
+          'messageBody', 'deliveryStatus', 'triggeredByUid', 'createdAt'
+        ])
+        && data.loanId is string && data.loanId.size() >= 1 && data.loanId.size() <= 128
+        && data.borrowerName is string && data.borrowerName.size() >= 2 && data.borrowerName.size() <= 120
+        && data.recipientMasked is string && data.recipientMasked.size() >= 4 && data.recipientMasked.size() <= 32
+        && data.language is string && data.language.size() <= 8 && data.language in ['en', 'sw', 'fr', 'ha']
+        && data.templateType is string && data.templateType.size() <= 32 && data.templateType in ['upcoming_due', 'due_today', 'grace_warning', 'pre_lock_final', 'payment_receipt']
+        && data.messageBody is string && data.messageBody.size() >= 4 && data.messageBody.size() <= 500
+        && data.deliveryStatus is string && data.deliveryStatus.size() <= 24 && data.deliveryStatus in ['delivered', 'queued', 'failed']
+        && data.triggeredByUid is string && data.triggeredByUid.size() >= 1 && data.triggeredByUid.size() <= 128
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll([
+          'actorUid', 'actorEmail', 'actorRole', 'action',
+          'targetCollection', 'targetId', 'summary', 'payloadDigest', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'actorUid', 'actorEmail', 'actorRole', 'action',
+          'targetCollection', 'targetId', 'summary', 'payloadDigest', 'createdAt'
+        ])
+        && data.actorUid is string && data.actorUid.size() >= 1 && data.actorUid.size() <= 128
+        && data.actorEmail is string && data.actorEmail.size() >= 3 && data.actorEmail.size() <= 200
+        && data.actorRole is string && data.actorRole.size() >= 2 && data.actorRole.size() <= 32
+        && data.action is string && data.action.size() >= 2 && data.action.size() <= 80
+        && data.targetCollection is string && data.targetCollection.size() >= 2 && data.targetCollection.size() <= 64
+        && data.targetId is string && data.targetId.size() >= 1 && data.targetId.size() <= 128
+        && data.summary is string && data.summary.size() >= 2 && data.summary.size() <= 500
+        && data.payloadDigest is string && data.payloadDigest.size() >= 6 && data.payloadDigest.size() <= 128
+        && data.createdAt is timestamp;
+    }
+
+    // Connection test doc
+    match /test/connection {
+      allow get: if isSignedIn();
+    }
+
+    // Staff Users & RBAC
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isSuperAdmin());
+      allow list: if isSuperAdmin();
+      allow create: if isSignedIn() && isValidId(userId) && isValidStaffUser(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isSuperAdmin() ||
+          (
+            request.auth.uid == userId &&
+            incoming().uid == request.auth.uid &&
+            incoming().email == request.auth.token.email &&
+            incoming().role == 'auditor' &&
+            incoming().status == 'active'
+          )
+        );
+      allow update: if isSuperAdmin() && isValidId(userId) && isValidStaffUser(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().uid == existing().uid
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // Loans
+    match /loans/{loanId} {
+      allow get: if isActiveStaff() && isValidId(loanId) && (isPortfolioViewer() || existing().assignedAgentId == request.auth.uid);
+      allow list: if isActiveStaff() && (isPortfolioViewer() || resource.data.assignedAgentId == request.auth.uid);
+      allow create: if isActiveStaff() && isValidId(loanId) && isValidLoanAccount(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (isRiskOrAdmin() || incoming().assignedAgentId == request.auth.uid);
+      allow update: if isActiveStaff() && isValidId(loanId) && isValidLoanAccount(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().loanCode == existing().loanCode
+        && incoming().updatedAt == request.time
+        && (
+          isRiskOrAdmin() ||
+          (
+            existing().assignedAgentId == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['amountPaid', 'remainingBalance', 'daysOverdue', 'status', 'nextDueDate', 'updatedAt'])
+          )
+        );
+      allow delete: if false;
+    }
+
+    // Isolated Encrypted Borrower PII
+    match /borrower_pii/{loanId} {
+      allow get: if isActiveStaff() && isValidId(loanId) && (isRiskOrAdmin() || existing().ownerAgentId == request.auth.uid);
+      allow list: if isActiveStaff() && (isRiskOrAdmin() || resource.data.ownerAgentId == request.auth.uid);
+      allow create: if isActiveStaff() && isValidId(loanId) && isValidBorrowerPII(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (isRiskOrAdmin() || incoming().ownerAgentId == request.auth.uid);
+      allow update: if isRiskOrAdmin() && isValidId(loanId) && isValidBorrowerPII(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().loanId == existing().loanId
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // Managed PAYGO Devices
+    match /devices/{deviceId} {
+      allow get: if isActiveStaff() && isValidId(deviceId) && (isPortfolioViewer() || existing().assignedAgentId == request.auth.uid);
+      allow list: if isActiveStaff() && (isPortfolioViewer() || resource.data.assignedAgentId == request.auth.uid);
+      allow create: if isActiveStaff() && isValidId(deviceId) && isValidManagedDevice(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (isRiskOrAdmin() || incoming().assignedAgentId == request.auth.uid);
+      allow update: if isActiveStaff() && isValidId(deviceId) && isValidManagedDevice(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().imei == existing().imei
+        && incoming().updatedAt == request.time
+        && (
+          isRiskOrAdmin() ||
+          (
+            existing().assignedAgentId == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['lockState', 'lastHeartbeat', 'batteryPct', 'paidUntil', 'leaseSeq', 'leaseSignature', 'updatedAt'])
+          )
+        );
+      allow delete: if false;
+    }
+
+    // Repayment Transactions (Immutable Ledger)
+    match /payments/{paymentId} {
+      allow get: if isActiveStaff() && isValidId(paymentId) && (isPortfolioViewer() || existing().recordedByUid == request.auth.uid);
+      allow list: if isActiveStaff() && (isPortfolioViewer() || resource.data.recordedByUid == request.auth.uid);
+      allow create: if isActiveStaff() && isValidId(paymentId) && isValidPayment(incoming())
+        && incoming().recordedByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && existsAfter(/databases/$(database)/documents/loans/$(incoming().loanId));
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // KYC & AI Credit Risk Applications
+    match /kyc_applications/{applicationId} {
+      allow get: if isActiveStaff() && isValidId(applicationId) && (isPortfolioViewer() || existing().submittedByUid == request.auth.uid);
+      allow list: if isActiveStaff() && (isPortfolioViewer() || resource.data.submittedByUid == request.auth.uid);
+      allow create: if isActiveStaff() && isValidId(applicationId) && isValidKycApplication(incoming())
+        && incoming().submittedByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isRiskOrAdmin() && isValidId(applicationId) && isValidKycApplication(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().submittedByUid == existing().submittedByUid
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // SMS Reminders
+    match /sms_reminders/{reminderId} {
+      allow get: if isActiveStaff() && isValidId(reminderId) && (isPortfolioViewer() || existing().triggeredByUid == request.auth.uid);
+      allow list: if isActiveStaff() && (isPortfolioViewer() || resource.data.triggeredByUid == request.auth.uid);
+      allow create: if isActiveStaff() && isValidId(reminderId) && isValidSmsReminder(incoming())
+        && incoming().triggeredByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && existsAfter(/databases/$(database)/documents/loans/$(incoming().loanId));
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // Immutable Audit Logs
+    match /audit_logs/{logId} {
+      allow get: if isPortfolioViewer() && isValidId(logId);
+      allow list: if isPortfolioViewer();
+      allow create: if isActiveStaff() && isValidId(logId) && isValidAuditLog(incoming())
+        && incoming().actorUid == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if false;
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "KoraPay PAYGO",
+  "description": "Emerging-market PAYGO smartphone financing platform with automated device locking, mobile money gateways, offline syncing, E2EE KYC, and real-time AI credit risk & fraud detection.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
